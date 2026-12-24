@@ -180,14 +180,18 @@ import {
 import { createShareUi, createOverlayView } from "/hub-share-ui.js";
 import {
   QUESTION_TYPES, MAX_QUESTIONS, MAX_INTAKE_PER_LINK,
-  OPEN_FORM_SQL, CLOSE_FORM_SQL, REOPEN_FORM_SQL, ARCHIVE_FORM_SQL, SUBMIT_SQL, SUBMIT_SIGNED_SQL, FORM_STATE_SQL,
+  OPEN_FORM_SQL, CLOSE_FORM_SQL, REOPEN_FORM_SQL, ARCHIVE_FORM_SQL, FORM_STATE_SQL,
   SAVE_DRAFT_SQL, ANSWER_FILE_SCOPE, attachedFile, answerFileIds,
   parseObject, parseStrings, isFileId,
   canManage as _canManage, canReview as _canReview, reviewersProblem, resolveCurrentMember,
-  audienceIds, inAudience, audienceLabel, completion, termsHash, submissionIntact, notifyAudience, safeLink,
+  audienceIds, inAudience, audienceLabel, completion, submissionIntact, notifyAudience, safeLink,
   formDraft, questionDraft, cleanAnswers, cleanSignature, answerText,
-  todoForms, byDueThenNewest, formById, mySubmission, isOverdue, searchableFields, formatDay, formatWhen, submittedWhileClosed, endClosedSpell,
+  todoForms, formById, mySubmission, isOverdue, searchableFields, formatDay, formatWhen, submittedWhileClosed, endClosedSpell,
   outcomeUnknown, failureLine, uploadFailureLine,
+  UPDATE_FORM_SQL, updateFormParams, INSERT_FORM_SQL, insertFormParams, signatureKept,
+  UPDATE_QUESTION_SQL, INSERT_QUESTION_SQL, REWRITE_QUESTION_SQL, questionValues, nextPosition, swapQuestions,
+  statementChanged, submitStatement, audiencePhrase as _audiencePhrase, openFormWarning, fillRequest,
+  formsForTab, newestPageQuery, newestPage, mergeById, signedFormsMissing, byNewestSubmitted, appendIntake, refreshIntake,
 } from "./logic.js";
 
 document.getElementById("page-glyph").innerHTML = glyph("checklist");
@@ -335,14 +339,9 @@ async function readAllById(first, params = []) {
  *  plaintext. Returns the rows and the cursor for the next page, null once
  *  there is none. */
 async function readNewestPage(table, where, params, cursor) {
-  const after = cursor ? " AND (created_at < ? OR (created_at = ? AND id < ?))" : "";
-  const { rows } = await db(
-    `SELECT * FROM ${table} WHERE ${where}${after} ORDER BY created_at DESC, id DESC LIMIT ${PAGE}`,
-    cursor ? [...params, cursor.created_at, cursor.created_at, cursor.id] : params,
-  );
-  const list = rows ?? [];
-  const last = list[list.length - 1];
-  return { rows: list, cursor: list.length === PAGE && last ? { created_at: last.created_at, id: last.id } : null };
+  const page = newestPageQuery(table, where, params, cursor, PAGE);
+  const { rows } = await db(page.sql, page.params);
+  return newestPage(rows, PAGE);
 }
 
 // "Show older" loads in flight, by key: a redraw draws a fresh, enabled
@@ -380,9 +379,7 @@ async function loadArchived({ more = false } = {}) {
 }
 
 function mergeForms(rows) {
-  const byId = new Map(forms.map(f => [f.id, f]));
-  for (const row of rows) byId.set(row.id, row);
-  forms = [...byId.values()];
+  forms = mergeById(forms, rows);
 }
 
 // Every submission of mine, in pages: a member's row per form is what decides
@@ -409,8 +406,7 @@ async function loadMineFor(formId) {
 // and print what they signed. Read by id, in chunks under the bound-parameter limit.
 async function loadSignedForms() {
   if (!DB) return;
-  const have = new Set(forms.map(f => f.id));
-  const missing = [...new Set(mine.filter(s => s.status === "submitted" && !have.has(s.form_id)).map(s => s.form_id))];
+  const missing = signedFormsMissing(mine, forms);
   for (let i = 0; i < missing.length; i += 90) {
     const ids = missing.slice(i, i + 90);
     const { rows } = await db(`SELECT * FROM app_forms__forms WHERE id IN (${ids.map(() => "?").join(", ")})`, ids);
@@ -431,8 +427,7 @@ async function loadQuestions(formId) {
 async function loadSubmissions(formId) {
   if (!DB) return submissionsByForm.get(formId) ?? [];
   const all = await readAllById(`SELECT * FROM app_forms__submissions WHERE form_id = ? ORDER BY id ASC LIMIT 200`, [formId]);
-  const at = (s) => String(s.submitted_at ?? "");
-  all.sort((x, y) => (!x.submitted_at - !y.submitted_at) || at(y).localeCompare(at(x)) || String(y.updated_at ?? "").localeCompare(String(x.updated_at ?? "")));
+  all.sort(byNewestSubmitted);
   submissionsByForm.set(formId, all);
   return all;
 }
@@ -449,27 +444,10 @@ async function loadIntake(formId, { more = false } = {}) {
   if (more) {
     if (!intakeCursor.get(formId)) return intakeByForm.get(formId) ?? [];
     const next = await page(intakeCursor.get(formId));
-    // Merged by id: a refresh may have landed while this page was loading.
-    const seen = new Set((intakeByForm.get(formId) ?? []).map(r => r.id));
-    list = [...(intakeByForm.get(formId) ?? []), ...next.rows.filter(r => !seen.has(r.id))];
-    cursor = next.cursor;
+    ({ list, cursor } = appendIntake(intakeByForm.get(formId) ?? [], next));
   } else {
-    // A refresh reads the newest page only and keeps the older pages the
-    // builder had already opened. Within the fresh page the hub's rows are
-    // the truth (a row missing there was removed); older rows stay until
-    // the next load, as does the cursor past them.
     const fresh = await page(null);
-    const had = intakeByForm.get(formId) ?? [];
-    const last = fresh.rows[fresh.rows.length - 1];
-    const older = (r) => !!fresh.cursor && !!last
-      && (String(r.created_at) < String(last.created_at) || (r.created_at === last.created_at && String(r.id) < String(last.id)));
-    // The older rows join on only if the fresh page reaches them: when more
-    // than a page arrived since the last load, the rows between the two were
-    // never read, and keeping the old cursor would skip them for good.
-    const reaches = had.length > 0 && !older(had[0]);
-    const kept = reaches ? had.filter(older) : [];
-    list = [...fresh.rows, ...kept];
-    cursor = kept.length ? intakeCursor.get(formId) ?? null : fresh.cursor;
+    ({ list, cursor } = refreshIntake(intakeByForm.get(formId) ?? [], fresh, intakeCursor.get(formId) ?? null));
   }
   intakeCursor.set(formId, cursor);
   intakeByForm.set(formId, list);
@@ -539,11 +517,7 @@ function renderTabs() {
 }
 
 function scopedList() {
-  if (currentTab === "todo") return ME?.id ? todoForms(forms, mine, ME.id, ctx()) : [];
-  if (currentTab === "all") return forms.filter(f => f.status === "open" || f.status === "closed").sort(byDueThenNewest);
-  if (currentTab === "drafts") return forms.filter(f => f.status === "draft").sort(byDueThenNewest);
-  if (currentTab === "archived") return forms.filter(f => f.status === "archived").sort(byDueThenNewest);
-  return [];
+  return formsForTab(currentTab, forms, mine, ME?.id, ctx());
 }
 
 function renderMain() {
@@ -789,11 +763,7 @@ function renderFill(form, questions, sub) {
     </form>`;
 }
 
-/** The audience as words inside a sentence: "everyone", or the label as is,
- *  so a member's or a group's name keeps its own capitals. */
-function audiencePhrase(form) {
-  return (form?.audience_kind ?? "everyone") === "everyone" ? "everyone" : audienceLabel(form, ctx());
-}
+function audiencePhrase(form) { return _audiencePhrase(form, ctx()); }
 
 function renderManage(form, questions) {
   const draft = form.status === "draft";
@@ -971,17 +941,6 @@ function readFormModal() {
   });
 }
 
-// A form's settings, written to an existing row. The signature switch and
-// statement change only while the form is a draft, decided by the row's
-// stored status in the statement itself: a tab that still believes an opened
-// form is a draft cannot rewrite what members are signing.
-const UPDATE_FORM_SQL =
-  `UPDATE app_forms__forms SET title = ?, description = ?, audience_kind = ?, audience_group_id = ?, audience_member_ids = ?, `
-  + `requires_signature = CASE WHEN status = 'draft' THEN ? ELSE requires_signature END, `
-  + `signature_text = CASE WHEN status = 'draft' THEN ? ELSE signature_text END, due_date = ?, updated_at = ? WHERE id = ?`;
-const updateFormParams = (v, now, id) =>
-  [v.title, v.description, v.audience_kind, v.audience_group_id, v.audience_member_ids, v.requires_signature, v.signature_text, v.due_date, now, id];
-
 async function saveForm(existingId) {
   const host = modalEl;
   const draft = readFormModal();
@@ -1005,8 +964,7 @@ async function saveForm(existingId) {
       // The statement only changes while the form is a draft (the CASE above).
       // A tab that still showed it as one is told, rather than shown a save
       // that quietly kept the old wording.
-      if (stored && stored.status !== "draft"
-        && (String(stored.signature_text ?? "") !== String(v.signature_text ?? "") || Number(stored.requires_signature) !== Number(v.requires_signature))) {
+      if (signatureKept(stored, v)) {
         toast("Saved. The form is already open, so its signature and statement were not changed.");
       }
     } else {
@@ -1014,10 +972,7 @@ async function saveForm(existingId) {
       // The row as stored, when this save had to find out what landed.
       let stored = null;
       try {
-        await db(
-          `INSERT INTO app_forms__forms (id, title, description, status, audience_kind, audience_group_id, audience_member_ids, requires_signature, signature_text, due_date, closes_at, created_by, created_at, updated_at) VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
-          [id, v.title, v.description, v.audience_kind, v.audience_group_id, v.audience_member_ids, v.requires_signature, v.signature_text, v.due_date, ME?.id ?? "demo", now, now],
-        );
+        await db(INSERT_FORM_SQL, insertFormParams(v, now, id, ME?.id ?? "demo"));
       } catch (e) {
         if (!outcomeUnknown(e)) throw e;
         if (!(await db(`SELECT id FROM app_forms__forms WHERE id = ?`, [id])).rows?.[0]) throw e;
@@ -1174,8 +1129,6 @@ async function frozenLine(formId) {
   return status && status !== "draft" ? "This form has been opened, so its questions can no longer change." : null;
 }
 
-const questionValues = (v) => [v.type, v.label, v.help, v.required, v.options, v.body, v.link_url, v.file_id, v.file_name];
-
 async function saveQuestion(existingId, formId) {
   const host = modalEl;
   const errEl = host?.querySelector("#modal-error");
@@ -1207,7 +1160,7 @@ async function saveQuestion(existingId, formId) {
       // otherwise write back a file another builder replaced, which the hub
       // has already deleted.
       const { changed } = await db(
-        `UPDATE app_forms__questions SET type = ?, label = ?, help = ?, required = ?, options = ?, body = ?, link_url = ?, file_id = ?, file_name = ? WHERE id = ? AND file_id IS ?`,
+        UPDATE_QUESTION_SQL,
         [...questionValues(v), existingId, host.dataset.openedFileId || null],
       );
       if (DB && Number(changed ?? 0) === 0) {
@@ -1223,10 +1176,10 @@ async function saveQuestion(existingId, formId) {
     } else {
       if (list.length >= MAX_QUESTIONS) throw userError(`A form can have at most ${MAX_QUESTIONS} questions.`);
       const id = host ? (host.dataset.rowId ||= crypto.randomUUID()) : crypto.randomUUID();
-      const position = list.reduce((max, q) => Math.max(max, Number(q.position) || 0), -1) + 1;
+      const position = nextPosition(list);
       try {
         await db(
-          `INSERT INTO app_forms__questions (id, form_id, position, type, label, help, required, options, body, link_url, file_id, file_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          INSERT_QUESTION_SQL,
           [id, formId, position, ...questionValues(v)],
         );
       } catch (e) {
@@ -1248,7 +1201,7 @@ async function saveQuestion(existingId, formId) {
         // since, so the row takes what it shows now; the hub reclaims a
         // document the earlier try named and this one does not.
         const { changed } = await db(
-          `UPDATE app_forms__questions SET type = ?, label = ?, help = ?, required = ?, options = ?, body = ?, link_url = ?, file_id = ?, file_name = ? WHERE id = ?`,
+          REWRITE_QUESTION_SQL,
           [...questionValues(v), id],
         );
         if (DB && Number(changed ?? 0) === 0) throw userError((await frozenLine(formId)) ?? failureLine(null, { action: "save the question", thing: "question", found: true }));
@@ -1290,20 +1243,10 @@ async function moveQuestion(id, dir) {
   if (i < 0 || j < 0 || j >= list.length) return;
   const a = list[i], b = list[j];
   try {
-    // All or nothing, and only from the positions this tab saw. Each step is
-    // guarded on the stored position, so a stale tab (another builder moved a
-    // question) or a frozen form (opened in another tab) changes nothing, and
-    // requireChanges rolls the whole swap back with a 409. Positions are
-    // UNIQUE per form, so the swap goes through a free one: a random negative
-    // place, never a question's, and not one another builder's swap at the
+    // The free position is random, so not one another builder's swap at the
     // same moment would pick too.
     const parked = -1 - Math.floor(Math.random() * 1e9);
-    const move = `UPDATE app_forms__questions SET position = ? WHERE id = ? AND position = ?`;
-    await dbBatch([
-      { sql: move, params: [parked, a.id, a.position], requireChanges: true },
-      { sql: move, params: [a.position, b.id, b.position], requireChanges: true },
-      { sql: move, params: [b.position, a.id, parked], requireChanges: true },
-    ]);
+    await dbBatch(swapQuestions(a, b, parked));
     const pa = a.position;
     a.position = b.position; b.position = pa;
     list.sort((x, y) => (x.position - y.position) || String(x.id).localeCompare(String(y.id)));
@@ -1354,7 +1297,7 @@ async function openFormToAudience(id) {
   const ids = audienceIds(form, ctx());
   const ok = await hubConfirm({
     message: `Open this form to ${audiencePhrase(form)}?`,
-    description: `${ids.length === 0 ? "Nobody is in its audience, so nobody will be told." : `${ids.length} ${ids.length === 1 ? "person" : "people"} will be told.`} The questions${Number(form.requires_signature) ? " and the signature statement" : ""} can no longer be changed.`,
+    description: openFormWarning(form, ids),
     confirmLabel: "Open form",
   });
   if (!ok) return;
@@ -1401,7 +1344,7 @@ async function openFormToAudience(id) {
   const results = await Promise.allSettled([
     audience === null ? Promise.resolve("nobody") : sendHubNotification({
       title: `New form: ${form.title}`,
-      body: form.due_date ? `Please fill it in by ${formatDay(form.due_date)}.` : "Please fill it in when you can.",
+      body: fillRequest(form),
       audience,
       url,
       idempotencyKey: `form-open:${id}`,
@@ -1826,8 +1769,7 @@ async function submitForm(formId) {
       // The member agreed to the statement on screen. If the stored one now
       // reads differently, signing would record wording they never saw: show
       // the new wording and ask for the agreement again.
-      if (Number(state.requires_signature) !== Number(form.requires_signature)
-        || (signs && (state.signature_text ?? "") !== (form.signature_text ?? ""))) {
+      if (statementChanged(form, state, signs)) {
         Object.assign(form, { requires_signature: state.requires_signature, signature_text: state.signature_text });
         fillState.signature.agreed = false;
         const agree = document.getElementById("sig-agree");
@@ -1851,11 +1793,8 @@ async function submitForm(formId) {
       const sub = await ensureDraftRow(form);
       const expected = draftBases.get(form.id);
       if (expected === undefined) adoptStoredDraft(form, sub);
-      const signedText = signs ? form.signature_text : "";
-      const hash = termsHash(questions, signedText);
-      const fileIds = JSON.stringify(answerFileIds(questions, checked.value.answers));
-      const params = [JSON.stringify(checked.value.answers), fileIds, sig.value.signed_name, signedText, hash, sub.id, expected];
-      const { changed } = await db(signs ? SUBMIT_SIGNED_SQL : SUBMIT_SQL, params);
+      const { sql, params, signedText, hash, fileIds } = submitStatement(form, signs, questions, checked.value.answers, sig.value.signed_name, sub.id, expected);
+      const { changed } = await db(sql, params);
       return { sub, signedText, hash, fileIds, params, changed };
     });
     let notice = "";
@@ -1969,7 +1908,7 @@ async function remind(formId) {
   if (btn) btn.disabled = true;
   const sent = await sendHubNotification({
     title: `Reminder: ${form.title}`,
-    body: form.due_date ? `Please fill it in by ${formatDay(form.due_date)}.` : "Please fill it in when you can.",
+    body: fillRequest(form),
     audience: outstanding,
     url: hubAppUrl(APP_ID, { formId }),
   }).catch(() => null);

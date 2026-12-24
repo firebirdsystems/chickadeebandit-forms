@@ -12,7 +12,7 @@ import {
   outcomeUnknown, failureLine, uploadFailureLine,
   OPEN_FORM_SQL, CLOSE_FORM_SQL, REOPEN_FORM_SQL, ARCHIVE_FORM_SQL, SUBMIT_SQL, SUBMIT_SIGNED_SQL, SAVE_DRAFT_SQL,
   MAX_TITLE, MAX_OPTIONS, QUESTION_TYPES, ANSWER_FILE_SCOPE, attachedFile, answerFileIds,
-  submittedWhileClosed, endClosedSpell,
+  submittedWhileClosed, endClosedSpell, UPDATE_QUESTION_SQL,
 } from "../src/logic.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -405,7 +405,7 @@ describe("the statements the page sends", () => {
     expect(all).toContain(JSON.stringify(REOPEN_FORM_SQL).slice(1, -1));
   });
   it("the page uses the exported statements, not copies", () => {
-    for (const name of ["OPEN_FORM_SQL", "CLOSE_FORM_SQL", "REOPEN_FORM_SQL", "ARCHIVE_FORM_SQL", "SUBMIT_SQL", "SUBMIT_SIGNED_SQL", "SAVE_DRAFT_SQL"]) expect(html).toContain(name);
+    for (const name of ["OPEN_FORM_SQL", "CLOSE_FORM_SQL", "REOPEN_FORM_SQL", "ARCHIVE_FORM_SQL", "SAVE_DRAFT_SQL", "UPDATE_FORM_SQL", "INSERT_FORM_SQL", "UPDATE_QUESTION_SQL", "INSERT_QUESTION_SQL", "submitStatement("]) expect(html).toContain(name);
   });
 });
 
@@ -461,15 +461,14 @@ describe("schema and manifest agree", () => {
     // closeModal, the click handler, and the signed-copy viewer that opens a dialog after a load.
     expect(html.match(/if \(modalEl\?\.dataset\.saving\) return;/g)).toHaveLength(3);
     // A stale edit never writes back a document another builder replaced.
-    expect(html).toContain("WHERE id = ? AND file_id IS ?`");
+    expect(UPDATE_QUESTION_SQL).toMatch(/ WHERE id = \? AND file_id IS \?$/);
     // An add that landed becomes an edit of its row, never a second insert.
     expect(html).toContain("if (btn) btn.dataset.id = row.id;");
     expect(html).toContain("if (v.file_id && v.file_id === host.dataset.uploadedFileId) host.dataset.uploadedFileId = \"\";");
   });
   it("never records a statement the member did not see, and never loses a member's own row", () => {
     // A statement that changed since it was shown stops the submit and asks again.
-    expect(html).toContain("|| (signs && (state.signature_text ?? \"\") !== (form.signature_text ?? \"\"))) {");
-    expect(html).toContain("if (Number(state.requires_signature) !== Number(form.requires_signature)");
+    expect(html).toContain("if (statementChanged(form, state, signs)) {");
     // Every live form, every submission of mine and every submission to a
     // form a reviewer opens are loaded, page by page, through one helper;
     // recovery reads one form's row directly.
@@ -487,8 +486,7 @@ describe("schema and manifest agree", () => {
     expect(html).toContain("const PAGE = 200;");
     // A reorder swaps both rows or neither.
     // A reorder is a guarded three-step swap through a free position, all or nothing.
-    expect(html).toContain("const move = `UPDATE app_forms__questions SET position = ? WHERE id = ? AND position = ?`;");
-    expect(html.match(/\{ sql: move, params: \[[^\]]+\], requireChanges: true \}/g)).toHaveLength(3);
+    expect(html).toContain("await dbBatch(swapQuestions(a, b, parked));");
     // The free position is random, so two builders' swaps never take the same one.
     expect(html).toContain("const parked = -1 - Math.floor(Math.random() * 1e9);");
     expect(migration).toContain("UNIQUE (form_id, position)");

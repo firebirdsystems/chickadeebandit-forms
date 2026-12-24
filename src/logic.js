@@ -655,3 +655,179 @@ export function failureLine(e, { action, thing, found, guarded = false } = {}) {
   if (found === true || e?.status === 409) return `This ${thing} was changed by someone else — check it first.`;
   return `Couldn’t ${action} — try again.`;
 }
+
+// ── What the page writes ─────────────────────────────────────────────────────
+
+/** A form's settings, written to an existing row. The signature switch and
+ *  statement change only while the form is a draft, decided by the row's
+ *  stored status in the statement itself: a tab that still believes an opened
+ *  form is a draft cannot rewrite what members are signing. */
+export const UPDATE_FORM_SQL =
+  `UPDATE app_forms__forms SET title = ?, description = ?, audience_kind = ?, audience_group_id = ?, audience_member_ids = ?, `
+  + `requires_signature = CASE WHEN status = 'draft' THEN ? ELSE requires_signature END, `
+  + `signature_text = CASE WHEN status = 'draft' THEN ? ELSE signature_text END, due_date = ?, updated_at = ? WHERE id = ?`;
+export const updateFormParams = (v, now, id) =>
+  [v.title, v.description, v.audience_kind, v.audience_group_id, v.audience_member_ids, v.requires_signature, v.signature_text, v.due_date, now, id];
+
+/** A new form, always a draft with no intake cutoff. */
+export const INSERT_FORM_SQL =
+  `INSERT INTO app_forms__forms (id, title, description, status, audience_kind, audience_group_id, audience_member_ids, requires_signature, signature_text, due_date, closes_at, created_by, created_at, updated_at) VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`;
+export const insertFormParams = (v, now, id, createdBy) =>
+  [id, v.title, v.description, v.audience_kind, v.audience_group_id, v.audience_member_ids, v.requires_signature, v.signature_text, v.due_date, createdBy, now, now];
+
+/** Whether a settings save left the stored signature or statement as it was:
+ *  the form had been opened, so UPDATE_FORM_SQL kept them, and they are not
+ *  what the dialog asked for. */
+export function signatureKept(stored, v) {
+  return !!stored && stored.status !== "draft"
+    && (String(stored.signature_text ?? "") !== String(v.signature_text ?? "") || Number(stored.requires_signature) !== Number(v.requires_signature));
+}
+
+/** A question's saved fields, in the order the statements below bind them. */
+export const questionValues = (v) => [v.type, v.label, v.help, v.required, v.options, v.body, v.link_url, v.file_id, v.file_name];
+
+/** An edit, guarded on the document the dialog opened with (questionValues,
+ *  id, that document's id or null). */
+export const UPDATE_QUESTION_SQL =
+  `UPDATE app_forms__questions SET type = ?, label = ?, help = ?, required = ?, options = ?, body = ?, link_url = ?, file_id = ?, file_name = ? WHERE id = ? AND file_id IS ?`;
+
+/** A new question (id, form id, position, questionValues). */
+export const INSERT_QUESTION_SQL =
+  `INSERT INTO app_forms__questions (id, form_id, position, type, label, help, required, options, body, link_url, file_id, file_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+
+/** The dialog's fields put on a row its own earlier try added (questionValues, id). */
+export const REWRITE_QUESTION_SQL =
+  `UPDATE app_forms__questions SET type = ?, label = ?, help = ?, required = ?, options = ?, body = ?, link_url = ?, file_id = ?, file_name = ? WHERE id = ?`;
+
+/** The place after every question on the list; the first is 0. */
+export function nextPosition(list) {
+  return list.reduce((max, q) => Math.max(max, Number(q.position) || 0), -1) + 1;
+}
+
+/** Two questions changing places: all or nothing, and only from the positions
+ *  this tab saw. Each step is guarded on the stored position, so a stale tab
+ *  (another builder moved a question) or a frozen form (opened in another tab)
+ *  changes nothing, and requireChanges rolls the whole swap back with a 409.
+ *  Positions are UNIQUE per form, so the swap goes through a free one:
+ *  `parked`, a negative place, never a question's. */
+export function swapQuestions(a, b, parked) {
+  const move = `UPDATE app_forms__questions SET position = ? WHERE id = ? AND position = ?`;
+  return [
+    { sql: move, params: [parked, a.id, a.position], requireChanges: true },
+    { sql: move, params: [a.position, b.id, b.position], requireChanges: true },
+    { sql: move, params: [b.position, a.id, parked], requireChanges: true },
+  ];
+}
+
+/** Whether the stored form (FORM_STATE_SQL) asks for a different signature, or
+ *  a different statement, from the one on this member's screen. `signs` is
+ *  whether the member is signing. */
+export function statementChanged(form, state, signs) {
+  return Number(state.requires_signature) !== Number(form.requires_signature)
+    || (signs && (state.signature_text ?? "") !== (form.signature_text ?? ""));
+}
+
+/** The statement that makes a draft final, guarded on `expected`, the revision
+ *  the answers rest on. The copy records the statement on screen, the hash of
+ *  the questions it was signed against, and the files its answers name. */
+export function submitStatement(form, signs, questions, answers, signedName, submissionId, expected) {
+  const signedText = signs ? form.signature_text : "";
+  const hash = termsHash(questions, signedText);
+  const fileIds = JSON.stringify(answerFileIds(questions, answers));
+  return {
+    sql: signs ? SUBMIT_SIGNED_SQL : SUBMIT_SQL,
+    params: [JSON.stringify(answers), fileIds, signedName, signedText, hash, submissionId, expected],
+    signedText, hash, fileIds,
+  };
+}
+
+// ── What the page says ───────────────────────────────────────────────────────
+
+/** The audience as words inside a sentence: "everyone", or the label as is,
+ *  so a member's or a group's name keeps its own capitals. */
+export function audiencePhrase(form, ctx) {
+  return (form?.audience_kind ?? "everyone") === "everyone" ? "everyone" : audienceLabel(form, ctx);
+}
+
+/** What a builder is told before a form opens: how many people (`ids`) hear of
+ *  it, and what freezes. */
+export function openFormWarning(form, ids) {
+  return `${ids.length === 0 ? "Nobody is in its audience, so nobody will be told." : `${ids.length} ${ids.length === 1 ? "person" : "people"} will be told.`} The questions${Number(form.requires_signature) ? " and the signature statement" : ""} can no longer be changed.`;
+}
+
+/** The body of the notification that a form is open, and of a reminder. */
+export function fillRequest(form) {
+  return form.due_date ? `Please fill it in by ${formatDay(form.due_date)}.` : "Please fill it in when you can.";
+}
+
+// ── What the page loads ──────────────────────────────────────────────────────
+
+/** The forms a tab lists. */
+export function formsForTab(tab, forms, submissions, memberId, ctx) {
+  if (tab === "todo") return memberId ? todoForms(forms, submissions, memberId, ctx) : [];
+  if (tab === "all") return forms.filter(f => f.status === "open" || f.status === "closed").sort(byDueThenNewest);
+  if (tab === "drafts") return forms.filter(f => f.status === "draft").sort(byDueThenNewest);
+  if (tab === "archived") return forms.filter(f => f.status === "archived").sort(byDueThenNewest);
+  return [];
+}
+
+/** One page of `table`, newest first, after `cursor` (the last row of the page
+ *  before, or null for the first). Keyset on (created_at, id). */
+export function newestPageQuery(table, where, params, cursor, pageSize) {
+  const after = cursor ? " AND (created_at < ? OR (created_at = ? AND id < ?))" : "";
+  return {
+    sql: `SELECT * FROM ${table} WHERE ${where}${after} ORDER BY created_at DESC, id DESC LIMIT ${pageSize}`,
+    params: cursor ? [...params, cursor.created_at, cursor.created_at, cursor.id] : params,
+  };
+}
+
+/** That page's rows and the cursor for the next one: null once the page was
+ *  not a full one, so there is none. */
+export function newestPage(rows, pageSize) {
+  const list = rows ?? [];
+  const last = list[list.length - 1];
+  return { rows: list, cursor: list.length === pageSize && last ? { created_at: last.created_at, id: last.id } : null };
+}
+
+/** `forms` with `rows` in place of any it already held. */
+export function mergeById(forms, rows) {
+  const byId = new Map(forms.map(f => [f.id, f]));
+  for (const row of rows) byId.set(row.id, row);
+  return [...byId.values()];
+}
+
+/** The forms behind a member's submitted copies that the list does not hold. */
+export function signedFormsMissing(submissions, forms) {
+  const have = new Set(forms.map(f => f.id));
+  return [...new Set(submissions.filter(s => s.status === "submitted" && !have.has(s.form_id)).map(s => s.form_id))];
+}
+
+/** Newest submitted copy first; a row with no submitted time comes last. */
+export function byNewestSubmitted(x, y) {
+  const at = (s) => String(s.submitted_at ?? "");
+  return (!x.submitted_at - !y.submitted_at) || at(y).localeCompare(at(x)) || String(y.updated_at ?? "").localeCompare(String(x.updated_at ?? ""));
+}
+
+/** The intake rows after "Show older": `next`, the page after those `held`.
+ *  Merged by id, since a refresh may have landed while it was loading. */
+export function appendIntake(held, next) {
+  const seen = new Set(held.map(r => r.id));
+  return { list: [...held, ...next.rows.filter(r => !seen.has(r.id))], cursor: next.cursor };
+}
+
+/** The intake rows after a refresh, which reads the newest page only and
+ *  keeps the older pages the builder had already opened. Within the fresh page
+ *  the hub's rows are the truth (a row missing there was removed); older rows
+ *  stay until the next load, as does `heldCursor`, the cursor past them.
+ *
+ *  The older rows join on only if the fresh page reaches them: when more than
+ *  a page arrived since the last load, the rows between the two were never
+ *  read, and keeping the old cursor would skip them for good. */
+export function refreshIntake(held, fresh, heldCursor) {
+  const last = fresh.rows[fresh.rows.length - 1];
+  const older = (r) => !!fresh.cursor && !!last
+    && (String(r.created_at) < String(last.created_at) || (r.created_at === last.created_at && String(r.id) < String(last.id)));
+  const reaches = held.length > 0 && !older(held[0]);
+  const kept = reaches ? held.filter(older) : [];
+  return { list: [...fresh.rows, ...kept], cursor: kept.length ? heldCursor : fresh.cursor };
+}
