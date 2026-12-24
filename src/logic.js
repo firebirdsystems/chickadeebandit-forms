@@ -421,6 +421,7 @@ export function questionDraft({ type, label, help, required, options, body, link
   if (cleanBody.length > MAX_BODY) return { error: `Keep the document text to ${MAX_BODY} characters.` };
   const cleanLink = type === "read" ? String(link_url ?? "").trim() : "";
   if (cleanLink && !/^https:\/\//.test(cleanLink)) return { error: "A link must start with https://." };
+  if (cleanLink && !safeLink(cleanLink)) return { error: "That link doesn’t work. Copy it again from the page you want people to read." };
   const cleanFile = type === "read" && isFileId(file_id) ? file_id : null;
   const cleanFileName = cleanFile ? String(file_name ?? "").trim().slice(0, MAX_LABEL) : "";
   if (type === "read" && !cleanBody && !cleanLink && !cleanFile) return { error: "A document step needs a document, text or a link to read." };
@@ -432,7 +433,7 @@ export function questionDraft({ type, label, help, required, options, body, link
       required: Number(required) ? 1 : 0,
       options: JSON.stringify(cleanOptions),
       body: cleanBody,
-      link_url: cleanLink,
+      link_url: safeLink(cleanLink),
       file_id: cleanFile,
       file_name: cleanFileName,
     },
@@ -535,11 +536,15 @@ export function notifyAudience(form, ctx) {
   return ids.length ? ids : null;
 }
 
-/** Whether a read step's link may be rendered as one. The builder's validator
- *  requires https, but a column any adult can write by SQL is re-checked
- *  where it becomes a clickable href. */
+/** A read step's link as it may be rendered, or "" when it cannot be one. The
+ *  builder's validator requires https, but a column any adult can write by SQL
+ *  is re-checked where it becomes a clickable href. Spaces, quotes and angle
+ *  brackets are written as their %-codes, which open the same page: dropping
+ *  the link instead left a step people could sign with nothing to read. */
 export function safeLink(url) {
-  return typeof url === "string" && /^https:\/\/[^\s"'<>]+$/.test(url) ? url : "";
+  if (typeof url !== "string" || !/^https:\/\//.test(url)) return "";
+  const encoded = url.replace(/[\s"<>]/g, encodeURIComponent).replace(/'/g, "%27");
+  try { return new URL(encoded) && encoded; } catch { return ""; }
 }
 
 /** True when a copy was submitted while its form was closed: after the

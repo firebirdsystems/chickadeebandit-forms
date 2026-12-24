@@ -84,6 +84,12 @@ describe("what a question may hold", () => {
   it("takes a link only when it starts with https", () => {
     expect(questionDraft({ type: "read", label: "Rules", link_url: "javascript:x//https://" }).error).toBe("A link must start with https://.");
   });
+  it("saves a link only as one the signer will see", () => {
+    const link = link_url => questionDraft({ type: "read", label: "Rules", link_url });
+    expect(link("https://example.org/Smith's rules.pdf").value.link_url).toBe("https://example.org/Smith%27s%20rules.pdf");
+    for (const bad of ["https://", "https://exa mple.org"]) expect(link(bad).error, bad).toBe("That link doesn’t work. Copy it again from the page you want people to read.");
+    expect(questionDraft({ type: "read", label: "Rules", body: "Read me", link_url: "" }).value.link_url).toBe("");
+  });
   it("names an uploaded document by up to 200 characters, or not at all", () => {
     expect(questionDraft({ type: "read", label: "Rules", file_id: UUID, file_name: x(MAX_LABEL + 5) }).value.file_name).toBe(x(MAX_LABEL));
     expect(questionDraft({ type: "read", label: "Rules", file_id: UUID }).value).toMatchObject({ file_id: UUID, file_name: "" });
@@ -274,9 +280,14 @@ describe("what a signature is given against", () => {
 
 describe("a link a member can press", () => {
   it("is a whole https address and nothing around it", () => {
-    for (const url of ["x https://example.org", "https://example.org/a b", 'https://example.org/"onclick="x', "https://", ["https://example.org"]]) {
+    for (const url of ["x https://example.org", "https://", "https://exa mple.org", "http://example.org", ["https://example.org"], null]) {
       expect(safeLink(url), String(url)).toBe("");
     }
+  });
+  it("has its spaces, quotes and brackets written as codes, so it still opens and stays inside its attribute", () => {
+    expect(safeLink("https://example.org/Smith's rules.pdf")).toBe("https://example.org/Smith%27s%20rules.pdf");
+    expect(safeLink('https://example.org/"onclick="x<b>')).toBe("https://example.org/%22onclick=%22x%3Cb%3E");
+    expect(safeLink("https://example.org/a%20b?c=1&d=2")).toBe("https://example.org/a%20b?c=1&d=2");
   });
 });
 
